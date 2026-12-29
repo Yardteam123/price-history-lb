@@ -17,6 +17,8 @@ Only prices are kept here. Products and sizes appear as short codes, and the add
 
 If a run fails, GitHub emails the owner and the last good figures stay in place. The website hides its price line when the figures are more than 3 days old.
 
+GitHub sends that email to whoever last changed the schedule line or switched the workflow back on. After any change to the schedule line, the owner should disable and enable the workflow once (Actions > Update prices > ...), so the emails keep coming to them.
+
 This repository has to stay public: the website cannot read `prices.json` from a private one.
 
 The website reads GitHub's copy of `prices.json`, which is at most 5 minutes old. Its backup is jsDelivr's copy, which renews every 12 hours.
