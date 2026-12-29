@@ -1,8 +1,8 @@
 # Price history
 
-Records prices every 6 hours and works out the lowest price of the last 30 days.
+Records prices every 6 hours and works out the lowest price of the last 30 days, after the extra discount the website gives everyone.
 
-- `history.json`: each price and when it started.
+- `history.json`: each price and when it started. `off` is the extra discount in %, read from the website at each check.
 - `prices.json`: the figures a website reads. Prices are in paise.
 - `update.mjs`: the script. `.github/workflows/update.yml` runs it.
 
@@ -13,7 +13,7 @@ Only prices are kept here. Products and sizes appear as short codes, and the add
 - Price cut within the last 30 days: the lowest price in the 30 days before that cut.
 - Otherwise: the lowest price in the last 30 days.
 - Nothing is published for a size until 30 days are known, or since it went on sale if that is more recent.
-- Discount codes are not counted.
+- The extra discount is taken off first, rounded to whole rupees as on the website. A bigger discount counts as a price cut.
 
 If a run fails, GitHub emails the owner and the last good figures stay in place. The website hides its price line when the figures are more than 3 days old.
 

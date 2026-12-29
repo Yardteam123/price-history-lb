@@ -1,9 +1,9 @@
-// Records every price and works out the lowest price of the last 30 days.
-//   history.json  every price and the time it started (kept so the 30 days can be worked out)
+// Records every price and works out the lowest price of the last 30 days, after the extra discount the website gives everyone.
+//   history.json  every price, and the extra discount in % ("off"), each with the time it started
 //   prices.json   the figures the website reads
 // Only prices are saved. Products and sizes appear as short codes (see `code`), never by name, link or id.
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 const DAY = 86400;
@@ -16,34 +16,57 @@ export const code = (id, length) => createHash('sha256').update(String(id)).dige
 const lowest = (h, from) =>
   Math.min(...h.filter((_, i) => !(i + 1 < h.length && h[i + 1][0] <= from)).map((e) => e[1]));
 
+/** The history of what shoppers really pay: the prices in `h` after the discounts in `off`, in whole rupees as the website shows it. */
+function discounted(h, off) {
+  const at = (list, time) => (list.findLast((e) => e[0] <= time) ?? list[0])[1];
+  const times = [...h, ...off].map((e) => e[0]).filter((time) => time >= h[0][0]).sort((a, b) => a - b);
+  const paid = [];
+  for (const time of times) {
+    const price = at(h, time), percent = at(off, time);
+    const after = percent ? Math.round((price * (100 - percent)) / 10000) * 100 : price;
+    if (paid.at(-1)?.[1] !== after) paid.push([time, after]);
+  }
+  return paid;
+}
+
 /**
  * One size. `h` is its history: [[time, price], ...]. A third value of 1 on the first entry means it went on sale then.
+ * `off` is the history of the extra discount: [[time, percent], ...].
  * Returns [price now, lowest to show, lowest to show if the price changes before the next run], or null if 30 days are not known.
+ * The price now is before the discount (the website looks it up by that). The lowest prices are after it.
  *  - price cut within the last 30 days: the lowest price in the 30 days BEFORE that cut
  *  - otherwise: the lowest price in the last 30 days
  */
-export function figures(h, now) {
+export function figures(h, now, off = [[0, 0]]) {
+  if (h[0][0] > now - WINDOW && !h[0][2]) return null;
+  const priceNow = h.at(-1)[1];
+  h = discounted(h, off);
   const last = h.length - 1;
   const [changedAt, price] = h[last];
-  if (h[0][0] > now - WINDOW && !h[0][2]) return null;
   const low30 = lowest(h, now - WINDOW);
   const recentCut = last > 0 && h[last - 1][1] > price && changedAt > now - WINDOW;
-  return [price, recentCut ? lowest(h.slice(0, last), changedAt - WINDOW) : low30, low30];
+  return [priceNow, recentCut ? lowest(h.slice(0, last), changedAt - WINDOW) : low30, low30];
 }
 
-/** Adds today's prices to the history. `catalogue` is { product: { size: price } }. */
-export function record(history, catalogue, now) {
+/** Adds a value to a list of [time, value] if it changed, and drops what ended over 60 days ago. */
+function note(list, now, value) {
+  if (list.at(-1)[1] !== value) list.push([now, value]);
+  while (list.length > 1 && list[1][0] <= now - 2 * WINDOW) list.shift();
+}
+
+/** Adds today's prices to the history. `catalogue` is { product: { size: price } }. Without `percent`, the last known discount stays. */
+export function record(history, catalogue, now, percent = null) {
   const running = history.checked_at && now - history.checked_at <= 1.5 * DAY;
   for (const [p, sizes] of Object.entries(catalogue)) {
     const saved = (history.products[p] ??= {});
     for (const [s, price] of Object.entries(sizes)) {
-      const h = saved[s];
       // Not there at the last run, and that run was recent: it is new on sale.
-      if (!h) saved[s] = [running ? [now, price, 1] : [now, price]];
-      else if (h.at(-1)[1] !== price) h.push([now, price]);
-      while (saved[s].length > 1 && saved[s][1][0] <= now - 2 * WINDOW) saved[s].shift();
+      saved[s] ??= [running ? [now, price, 1] : [now, price]];
+      note(saved[s], now, price);
     }
   }
+  history.off ??= [[now, percent ?? 0]];
+  note(history.off, now, percent ?? history.off.at(-1)[1]);
   history.checked_at = now;
 }
 
@@ -56,7 +79,7 @@ export function publish(history, catalogue, now) {
     const cheapest = Math.min(...Object.values(sizes));
     let cardLow = Infinity, anyLow = Infinity;
     for (const [s, price] of Object.entries(sizes)) {
-      const f = figures(history.products[p][s], now);
+      const f = figures(history.products[p][s], now, history.off);
       if (!f) { complete = false; continue; }
       groups.set(f.join(), [...(groups.get(f.join()) ?? []), s]);
       anyLow = Math.min(anyLow, f[2]);
@@ -72,8 +95,8 @@ export function publish(history, catalogue, now) {
 }
 
 /** One product per line, so each change in the history of this repository shows only what moved. */
-export const lines = ({ checked_at, products }) =>
-  `{"checked_at":${checked_at},"products":{\n` +
+export const lines = ({ products, ...rest }) =>
+  JSON.stringify(rest).slice(0, -1) + ',"products":{\n' +
   Object.keys(products).sort().map((p) => `"${p}":${JSON.stringify(products[p])}`).join(',\n') + '\n}}\n';
 
 const QUERY = `query ($after: String) @inContext(country: IN) {
@@ -83,30 +106,35 @@ const QUERY = `query ($after: String) @inContext(country: IN) {
   }
 }`;
 
-async function ask(shop, after) {
+/** Tries up to 5 times, waiting longer each time. */
+async function retry(what, action) {
   for (let attempt = 1; ; attempt++) {
-    let problem;
     try {
-      const res = await fetch(`https://${shop}/api/2026-10/graphql.json`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ query: QUERY, variables: { after } }),
-      });
-      const body = res.ok ? await res.json() : null;
-      if (body?.data && !body.errors) return body.data.products;
-      problem = body ? JSON.stringify(body.errors).slice(0, 300) : `status ${res.status}`;
+      return await action();
     } catch (error) {
-      problem = error.message;
+      if (attempt === 5) throw new Error(`${what} did not answer after 5 tries: ${error.message}`);
+      await new Promise((done) => setTimeout(done, attempt * 15000));
     }
-    if (attempt === 5) throw new Error(`The price list did not answer after 5 tries: ${problem}`);
-    await new Promise((done) => setTimeout(done, attempt * 15000));
   }
 }
+
+const ask = (shop, query, variables) =>
+  retry('The price list', async () => {
+    const res = await fetch(`https://${shop}/api/2026-10/graphql.json`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query, variables }),
+    });
+    if (!res.ok) throw new Error(`status ${res.status}`);
+    const body = await res.json();
+    if (!body.data || body.errors) throw new Error(JSON.stringify(body.errors).slice(0, 300));
+    return body.data.products;
+  });
 
 export async function readPrices(shop) {
   const catalogue = {};
   for (let after = null, more = true; more; ) {
-    const page = await ask(shop, after);
+    const page = await ask(shop, QUERY, { after });
     for (const product of page.nodes) {
       if (product.variants.pageInfo.hasNextPage) throw new Error('A product has more than 100 sizes: raise the limit in QUERY');
       const sizes = (catalogue[code(product.id.split('/').pop(), 12)] = {});
@@ -122,6 +150,19 @@ export async function readPrices(shop) {
   return catalogue;
 }
 
+/** The extra discount, in %, that the website gives everyone. Every product page states it, so the best seller's page is read. */
+export async function readDiscount(shop) {
+  const { nodes: [product] } = await ask(shop, '{ products(first: 1, sortKey: BEST_SELLING) { nodes { handle } } }');
+  return retry('The website', async () => {
+    const res = await fetch(`https://${shop}/products/${product.handle}`);
+    if (!res.ok) throw new Error(`status ${res.status}`);
+    const page = await res.text();
+    // Every normal page names this repository, as the place its figures come from.
+    if (!page.includes(process.env.GITHUB_REPOSITORY)) throw new Error('not a normal page');
+    return +(page.match(/\bpct: (\d+),\s*prefix:/)?.[1] ?? 0);
+  });
+}
+
 async function main() {
   const shop = process.env.PRICE_SOURCE;
   if (!shop) throw new Error('Add the secret PRICE_SOURCE: Settings > Secrets and variables > Actions');
@@ -133,11 +174,18 @@ async function main() {
   const before = Object.keys(JSON.parse(readFileSync('prices.json', 'utf8')).products).length;
   if (!found || found < before * 0.7) throw new Error(`Only ${found} products found, ${before} last time. Nothing was saved.`);
 
+  const percent = await readDiscount(shop).catch((error) => {
+    // The prices still count, with the last known discount. The workflow then marks the run as failed, so the owner hears about it.
+    console.log(`The extra discount could not be read, so the last known one was used. ${error.message}`);
+    if (process.env.GITHUB_ENV) appendFileSync(process.env.GITHUB_ENV, 'DISCOUNT_NOT_READ=1\n');
+    return null;
+  });
+
   const now = Math.floor(Date.now() / 1000);
-  record(history, catalogue, now);
+  record(history, catalogue, now, percent);
   writeFileSync('history.json', lines(history));
   writeFileSync('prices.json', lines(publish(history, catalogue, now)));
-  console.log(`${found} products checked`);
+  console.log(`${found} products checked, extra discount ${history.off.at(-1)[1]}%`);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) await main();

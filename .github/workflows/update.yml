@@ -36,3 +36,8 @@ jobs:
           curl -fsS --retry 3 -o /tmp/copy.json "https://cdn.jsdelivr.net/$file" ||
             { echo '::error::The website cannot read prices.json. Is this repository public?'; exit 1; }
           cmp -s /tmp/copy.json prices.json || echo '::warning::The website still has an older copy. It renews by itself within about 12 hours.'
+      - name: Report if the extra discount could not be read
+        if: env.DISCOUNT_NOT_READ
+        run: |
+          echo '::error::Prices are up to date, but the extra discount could not be read from the website, so the last known one was used.'
+          exit 1

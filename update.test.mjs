@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { code, figures, lines, publish, readPrices, record } from './update.mjs';
+import { code, figures, lines, publish, readDiscount, readPrices, record } from './update.mjs';
 
 const D = 86400, T = 1800000000;
 /** Checks every 6 hours from day 0 to `end`. Steps are [day, price]; the first price was already known to hold from day 0. */
@@ -66,4 +66,47 @@ test('reads every page, tries again when busy, and accepts rupees only', async (
   answers.push(...Array(5).fill({ ok: false, status: 403 }));
   await assert.rejects(readPrices('x'), /5 tries: status 403/);
 });
+
+// The extra discount
+const long = [[T - 90 * D, 158000]], ten = [[T - 90 * D, 10]];
+test('the discount is taken off, and the price now stays as listed', () => assert.deepEqual(figures(long, T, ten), [158000, 142200, 142200]));
+test('whole rupees, halves up, as the website rounds', () => assert.deepEqual(figures([[T - 90 * D, 111500]], T, ten), [111500, 100400, 100400]));
+test('no discount: paise are kept', () => assert.deepEqual(figures([[T - 90 * D, 199950]], T, [[T, 0]]), [199950, 199950, 199950]));
+test('price cut: the lowest before the cut, after the discount', () => assert.deepEqual(figures([...long, [T - 3 * D, 120000]], T, ten), [120000, 142200, 108000]));
+test('a bigger discount counts as a price cut', () => assert.deepEqual(figures(long, T, [...ten, [T - 3 * D, 20]]), [158000, 142200, 126400]));
+test('a discount that ended still counts for 30 days', () => {
+  const off = [...ten, [T - 3 * D, 0]];
+  assert.deepEqual(figures(long, T, off), [158000, 142200, 142200]);
+  assert.deepEqual(figures(long, T + 28 * D, off), [158000, 158000, 158000]);
+});
+test('a new product with a discount older than itself', () => assert.deepEqual(figures([[T - D, 100000, 1]], T, ten), [100000, 90000, 90000]));
+test('the card and the sizes use the discount', () => {
+  const h = { off: ten, products: { p: { a: [[T - 90 * D, 200000]], b: [[T - 90 * D, 158000]], c: [[T - 90 * D, 158000]] } } };
+  assert.deepEqual(publish(h, { p: { a: 200000, b: 158000, c: 158000 } }, T).products.p, {
+    c: [158000, 142200, 142200], v: [[200000, 180000, 180000, 'a'], [158000, 142200, 142200]],
+  });
+});
+test('the discount is recorded, stays when it could not be read, and is saved with the history', () => {
+  const h = { products: {} };
+  for (const [day, percent] of [[0, 10], [1, 10], [2, null], [3, 15], [4, 0]]) record(h, { p: { a: 100 } }, T + day * D, percent);
+  assert.deepEqual(h.off, [[T, 10], [T + 3 * D, 15], [T + 4 * D, 0]]);
+  assert.deepEqual(JSON.parse(lines(h)), h);
+  record(h, { p: { a: 100 } }, T + 200 * D, 0);
+  assert.deepEqual(h.off, [[T + 4 * D, 0]]);
+});
+test('the discount is read from a normal product page only', async (t) => {
+  process.env.GITHUB_REPOSITORY = 'owner/repo';
+  const list = { ok: true, json: async () => ({ data: { products: { nodes: [{ handle: 'x' }] } } }) };
+  const page = (text) => ({ ok: true, text: async () => text });
+  const answers = [];
+  t.mock.method(globalThis, 'setTimeout', (f) => setImmediate(f));
+  t.mock.method(globalThis, 'fetch', async () => answers.shift());
+  answers.push(list, { ok: false, status: 429 }, page('{\n pct: 10,\n prefix: "a" } owner/repo'));
+  assert.equal(await readDiscount('x'), 10);
+  answers.push(list, page('owner/repo, no extra discount, pct: 50'));
+  assert.equal(await readDiscount('x'), 0);
+  answers.push(list, ...Array(5).fill(page('pct: 10, prefix: another page')));
+  await assert.rejects(readDiscount('x'), /5 tries: not a normal page/);
+});
+
 test('codes match the ones the website makes', () => assert.equal(code('123', 8), 'a665a459'));
