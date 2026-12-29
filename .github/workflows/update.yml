@@ -13,7 +13,7 @@ concurrency: update-prices
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - run: node --test
@@ -31,18 +31,20 @@ jobs:
       - name: Refresh the copy the website reads, until it has the new figures
         run: |
           file="gh/$GITHUB_REPOSITORY@main/prices.json"
-          refresh() { curl -fsS "https://purge.jsdelivr.net/$file" | grep -q '"throttled": false' || echo 'Not refreshed'; }
+          saved() { head -c 40 "$1" | grep -oE '[0-9]{10}' | head -1; }
+          echo "New figures: $(saved prices.json)"
           for try in 1 2 3 4 5 6; do
-            refresh
+            address="$file?$(($(date +%s) / 21600))" # the same address as the website uses
+            for one in "$address" "$file"; do
+              curl -fsS "https://purge.jsdelivr.net/$one" | tr -d ' \n' | grep -oE '"throttled":(true|false)' || echo 'Not refreshed'
+            done
             sleep 20
-            # the same address as the website uses
-            curl -fsS --retry 3 -o /tmp/copy.json "https://cdn.jsdelivr.net/$file?$(($(date +%s) / 21600))" ||
-              { echo '::error::The website cannot read prices.json. Is this repository public?'; exit 1; }
-            if cmp -s /tmp/copy.json prices.json; then
-              refresh # once more, for places that picked up the old file in the meantime
-              echo "The website has the new figures (try $try)"
-              exit 0
-            fi
+            for one in "$file" "$address"; do
+              curl -fsS --retry 3 -D /tmp/headers -o /tmp/copy.json "https://cdn.jsdelivr.net/$one" ||
+                { echo '::error::The website cannot read prices.json. Is this repository public?'; exit 1; }
+              echo "try $try, $(date -u +%T), ${one#*@main/}: $(saved /tmp/copy.json) $(tr -d '\r' < /tmp/headers | grep -iE '^(age|x-cache|cf-cache-status|x-jsd-version|x-served-by|etag):' | tr '\n' ' ')"
+            done
+            cmp -s /tmp/copy.json prices.json && exit 0
             sleep 60 # just after a push, the old file can still be handed out for a few minutes
           done
           echo '::warning::The website still has an older copy. It renews by itself within about 12 hours.'
