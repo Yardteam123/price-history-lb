@@ -1,8 +1,16 @@
 name: Update prices
 
 on:
+  # GitHub starts these late, often by hours, and only one start per line can wait. So each start has its own line.
   schedule:
-    - cron: '23 */6 * * *' # every 6 hours; GitHub may start it late
+    - cron: '23 0 * * *'
+    - cron: '23 3 * * *'
+    - cron: '23 6 * * *'
+    - cron: '23 9 * * *'
+    - cron: '23 12 * * *'
+    - cron: '23 15 * * *'
+    - cron: '23 18 * * *'
+    - cron: '23 21 * * *'
   workflow_dispatch: # the "Run workflow" button
 
 permissions:
@@ -16,6 +24,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: main # the latest figures, also if this run had to wait for another one
       - run: node --test
       - run: node update.mjs
         env:
